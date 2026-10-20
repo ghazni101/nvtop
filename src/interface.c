@@ -28,6 +28,7 @@
 #include "nvtop/interface_options.h"
 #include "nvtop/interface_ring_buffer.h"
 #include "nvtop/interface_setup_win.h"
+#include "nvtop/pcie_utilization.h"
 #include "nvtop/plot.h"
 #include "nvtop/time.h"
 #include "nvtop/version.h"
@@ -82,6 +83,66 @@ static unsigned int sizeof_device_field[device_field_count] = {
     [device_clock] = 11,      [device_mem_clock] = 11,   [device_pcie] = 46,        [device_shadercores] = 9,
     [device_l2features] = 11, [device_execengines] = 11,
 };
+
+// True if any monitored device has NVLink hardware support (even if 0 links active).
+// Controls whether to allocate the nvlink_info window for displaying "NVL3 0x" etc.
+static bool any_device_has_nvlink = false;
+// True if any monitored device has NVLink with active links (linkCount > 0).
+// Controls layout adjustments (shrinking fan field) and the nvlink_errors
+// window allocation.
+static bool any_device_has_nvlink_active = false;
+
+bool nvtop_probe_nvlink_list(struct list_head *devices) {
+  // Skip re-probing if we already know at least one device has NVLink.
+  // NVLink support is a static hardware property that does not change at runtime.
+  if (any_device_has_nvlink)
+    return true;
+
+  bool has_nvlink = false;
+  bool has_nvlink_active = false;
+
+  struct gpu_info *gpu;
+  list_for_each_entry(gpu, devices, list) {
+    struct nvlink_info nvl = {0};
+    // nvtop_get_nvlink_info returns num_links (could be 0 for "supported but no bridge").
+    // Check nvl.supported separately to catch the 0-link case.
+    nvtop_get_nvlink_info(gpu, &nvl);
+    if (nvl.supported) {
+      has_nvlink = true;
+      if (nvl.num_links > 0)
+        has_nvlink_active = true;
+    }
+  }
+
+  any_device_has_nvlink = has_nvlink;
+  any_device_has_nvlink_active = has_nvlink_active;
+
+  return has_nvlink;
+}
+
+// True if any monitored device exposes memory ECC error counters (professional/
+// datacenter GPUs). Controls whether the ECC field reserves panel width at all.
+static bool any_device_has_ecc = false;
+
+bool nvtop_probe_ecc_list(struct list_head *devices) {
+  // Skip re-probing if we already know at least one device supports ECC.
+  // ECC support is a static hardware property that does not change at runtime.
+  if (any_device_has_ecc)
+    return true;
+
+  bool has_ecc = false;
+
+  struct gpu_info *gpu;
+  list_for_each_entry(gpu, devices, list) {
+    if (nvtop_get_ecc_support(gpu)) {
+      has_ecc = true;
+      break;
+    }
+  }
+
+  any_device_has_ecc = has_ecc;
+  return has_ecc;
+}
 
 static unsigned int sizeof_process_field[process_field_count] = {
     [process_pid] = 7,       [process_user] = 4,          [process_gpu_id] = 3,   [process_type] = 8,
@@ -214,6 +275,8 @@ static void free_device_windows(struct device_window *dwin) {
   delwin(dwin->gpu_clock_info);
   delwin(dwin->mem_clock_info);
   delwin(dwin->power_info);
+  if (dwin->ecc_info != NULL)
+    delwin(dwin->ecc_info);
   delwin(dwin->temperature);
   delwin(dwin->fan_speed);
   delwin(dwin->shader_cores);
@@ -711,6 +774,23 @@ static void draw_percentage_meter(WINDOW *win, const char *prelude, unsigned int
 
 static const char *memory_prefix[] = {" B", "Ki", "Mi", "Gi", "Ti", "Pi"};
 
+static void format_bytes(char *buffer, size_t size, uint64_t bytes) {
+  double value = bytes;
+  size_t unit = 0;
+  while (unit < sizeof(memory_prefix) / sizeof(*memory_prefix) - 1 && value >= 1000.) {
+    value /= 1024.;
+    ++unit;
+  }
+  const char *suffix = unit ? "B" : "";
+
+  if (unit == 0 || value >= 100.)
+    snprintf(buffer, size, "%.0f%s%s", value, memory_prefix[unit], suffix);
+  else if (value >= 10.)
+    snprintf(buffer, size, "%.1f%s%s", value, memory_prefix[unit], suffix);
+  else
+    snprintf(buffer, size, "%.2f%s%s", value, memory_prefix[unit], suffix);
+}
+
 static void draw_temp_color(WINDOW *win, unsigned int temp, unsigned int temp_slowdown, bool celsius) {
   unsigned int temp_convert;
   if (celsius)
@@ -746,6 +826,7 @@ static void draw_temp_color(WINDOW *win, unsigned int temp, unsigned int temp_sl
   wnoutrefresh(win);
 }
 
+
 static void draw_devices(struct list_head *devices, struct nvtop_interface *interface) {
   struct gpu_info *device;
   unsigned dev_id = 0;
@@ -769,7 +850,7 @@ static void draw_devices(struct list_head *devices, struct nvtop_interface *inte
       draw_percentage_meter(gpu_util_win, "GPU", device->dynamic_info.gpu_util_rate, buff);
     } else {
       snprintf(buff, 1024, "N/A");
-      draw_percentage_meter(gpu_util_win, "GPU", 0, buff);
+      draw_percentage_meter(gpu_util_win, DEVICE_UNIT_NAME(device), 0, buff);
     }
 
     if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, total_memory) &&
@@ -1240,7 +1321,7 @@ static char process_print_buffer[process_buffer_line_size];
 
 static void print_processes_on_screen(all_processes all_procs, struct process_window *process,
                                       enum process_field sort_criterion, process_field_displayed fields_to_display,
-                                      bool sort_descending) {
+                                      bool sort_descending, bool dynamic_memory_units) {
   WINDOW *win = process->option_window.state == nvtop_option_state_hidden ? process->process_win
                                                                           : process->process_with_option_win;
   struct gpuid_and_process *processes = all_procs.processes;
@@ -1398,7 +1479,15 @@ static void print_processes_on_screen(all_processes all_procs, struct process_wi
 
     if (process_is_field_displayed(process_memory, fields_to_display)) {
       if (GPUINFO_PROCESS_FIELD_VALID(processes[i].process, gpu_memory_usage)) {
-        if (GPUINFO_PROCESS_FIELD_VALID(processes[i].process, gpu_memory_percentage)) {
+        if (dynamic_memory_units) {
+          char formatted_memory[sizeof(memory)];
+          format_bytes(formatted_memory, sizeof(formatted_memory), processes[i].process->gpu_memory_usage);
+          if (GPUINFO_PROCESS_FIELD_VALID(processes[i].process, gpu_memory_percentage)) {
+            snprintf(memory, sizeof(memory), "%s %3u%%", formatted_memory, processes[i].process->gpu_memory_percentage);
+          } else {
+            snprintf(memory, sizeof(memory), "%s", formatted_memory);
+          }
+        } else if (GPUINFO_PROCESS_FIELD_VALID(processes[i].process, gpu_memory_percentage)) {
           snprintf(memory, 9 + 1, "%6uMiB", (unsigned)(processes[i].process->gpu_memory_usage / 1048576));
           snprintf(memory + 9, sizeof_process_field[process_memory] - 9 + 1, " %3u%%",
                    processes[i].process->gpu_memory_percentage);
@@ -1423,11 +1512,15 @@ static void print_processes_on_screen(all_processes all_procs, struct process_wi
     }
 
     if (process_is_field_displayed(process_cpu_mem_usage, fields_to_display)) {
-      if (GPUINFO_PROCESS_FIELD_VALID(processes[i].process, cpu_memory_res))
-        snprintf(cpu_mem, sizeof_process_field[process_cpu_mem_usage] + 1, "%zuMiB",
-                 processes[i].process->cpu_memory_res / 1048576);
-      else
+      if (GPUINFO_PROCESS_FIELD_VALID(processes[i].process, cpu_memory_res)) {
+        if (dynamic_memory_units)
+          format_bytes(cpu_mem, sizeof(cpu_mem), processes[i].process->cpu_memory_res);
+        else
+          snprintf(cpu_mem, sizeof_process_field[process_cpu_mem_usage] + 1, "%zuMiB",
+                   processes[i].process->cpu_memory_res / 1048576);
+      } else {
         snprintf(cpu_mem, sizeof_process_field[process_cpu_mem_usage] + 1, "N/A");
+      }
       printed += snprintf(&process_print_buffer[printed], process_buffer_line_size - printed, "%*s ",
                           sizeof_process_field[process_cpu_mem_usage], cpu_mem);
     }
@@ -1545,7 +1638,8 @@ static void draw_processes(struct list_head *devices, struct nvtop_interface *in
   }
 
   print_processes_on_screen(all_procs, &interface->process, interface->options.sort_processes_by,
-                            interface->options.process_fields_displayed, interface->options.sort_descending_order);
+                            interface->options.process_fields_displayed, interface->options.sort_descending_order,
+                            interface->options.dynamic_memory_units);
 }
 
 static const char *signalNames[] = {
@@ -1821,10 +1915,13 @@ void save_current_data_to_ring(struct list_head *devices, struct nvtop_interface
           break;
         case plot_gpu_power_draw_rate:
           if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw) &&
-              GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw_max)) {
+              GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw_max) &&
+              device->dynamic_info.power_draw_max > 0) {
             data_val = device->dynamic_info.power_draw * 100 / device->dynamic_info.power_draw_max;
             if (data_val > 100)
               data_val = 100u;
+          } else {
+            data_val = 0;
           }
           break;
         case plot_fan_speed:
@@ -1834,19 +1931,39 @@ void save_current_data_to_ring(struct list_head *devices, struct nvtop_interface
           break;
         case plot_gpu_clock_rate:
           if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_clock_speed) &&
-              GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_clock_speed_max)) {
+              GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_clock_speed_max) &&
+              device->dynamic_info.gpu_clock_speed_max > 0) {
             data_val = device->dynamic_info.gpu_clock_speed * 100 / device->dynamic_info.gpu_clock_speed_max;
           }
           break;
         case plot_gpu_mem_clock_rate:
           if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, mem_clock_speed) &&
-              GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, mem_clock_speed_max)) {
+              GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, mem_clock_speed_max) &&
+              device->dynamic_info.mem_clock_speed_max > 0) {
             data_val = device->dynamic_info.mem_clock_speed * 100 / device->dynamic_info.mem_clock_speed_max;
           }
           break;
         case plot_effective_load_rate:
           if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, effective_load_rate)) {
             data_val = device->dynamic_info.effective_load_rate;
+          }
+          break;
+        case plot_pcie_rx_rate:
+          if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_rx))
+            data_val = pcie_load_percent(device->dynamic_info.pcie_rx, &device->static_info);
+          break;
+        case plot_pcie_tx_rate:
+          if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_tx))
+            data_val = pcie_load_percent(device->dynamic_info.pcie_tx, &device->static_info);
+          break;
+        case plot_hvx_util_rate:
+          if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, hvx_util_rate)) {
+            data_val = device->dynamic_info.hvx_util_rate;
+          }
+          break;
+        case plot_hmx_util_rate:
+          if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, hmx_util_rate)) {
+            data_val = device->dynamic_info.hmx_util_rate;
           }
           break;
         case plot_information_count:
@@ -1861,7 +1978,17 @@ void save_current_data_to_ring(struct list_head *devices, struct nvtop_interface
   }
 }
 
-static unsigned populate_plot_data_from_ring_buffer(const struct nvtop_interface *interface,
+static struct gpu_info *get_device_by_id(struct list_head *devices, unsigned id) {
+  struct gpu_info *device;
+  unsigned i = 0;
+  list_for_each_entry(device, devices, list) {
+    if (i++ == id)
+      return device;
+  }
+  return NULL;
+}
+
+static unsigned populate_plot_data_from_ring_buffer(struct list_head *devices, const struct nvtop_interface *interface,
                                                     struct plot_window *plot_win, unsigned size_data_buff,
                                                     double data[size_data_buff],
                                                     char plot_legend[MAX_LINES_PER_PLOT][PLOT_MAX_LEGEND_SIZE]) {
@@ -1887,40 +2014,54 @@ static unsigned populate_plot_data_from_ring_buffer(const struct nvtop_interface
   for (unsigned i = 0; i < plot_win->num_devices_to_plot; ++i) {
     unsigned dev_id = plot_win->devices_ids[i];
     plot_info_to_draw to_draw = interface->options.gpu_specific_opts[dev_id].to_draw;
+    struct gpu_info *device = get_device_by_id(devices, dev_id);
+    const char *unit = device ? DEVICE_UNIT_NAME(device) : "GPU";
     unsigned data_ring_index = 0;
     for (enum plot_information info = plot_gpu_rate; info < plot_information_count; ++info) {
       if (plot_isset_draw_info(info, to_draw)) {
         // Populate the legend
         switch (info) {
         case plot_gpu_rate:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u %%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u %%", unit, dev_id);
           break;
         case plot_gpu_mem_rate:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u mem%%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u mem%%", unit, dev_id);
           break;
         case plot_encoder_rate:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u encode%%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u encode%%", unit, dev_id);
           break;
         case plot_decoder_rate:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u decode%%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u decode%%", unit, dev_id);
           break;
         case plot_gpu_temperature:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u temp(c)", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u temp(c)", unit, dev_id);
           break;
         case plot_gpu_power_draw_rate:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u power%%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u power%%", unit, dev_id);
           break;
         case plot_fan_speed:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u fan%%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u fan%%", unit, dev_id);
           break;
         case plot_gpu_clock_rate:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u clock%%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u clock%%", unit, dev_id);
           break;
         case plot_gpu_mem_clock_rate:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u mem clock%%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u mem clock%%", unit, dev_id);
           break;
         case plot_effective_load_rate:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u eff. load%%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u eff. load%%", unit, dev_id);
+          break;
+        case plot_hvx_util_rate:
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u HVX%%", unit, dev_id);
+          break;
+        case plot_hmx_util_rate:
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u HMX%%", unit, dev_id);
+          break;
+        case plot_pcie_rx_rate:
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u PCIe RX%%", dev_id);
+          break;
+        case plot_pcie_tx_rate:
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u PCIe TX%%", dev_id);
           break;
         case plot_information_count:
           break;
@@ -1950,7 +2091,7 @@ static unsigned populate_plot_data_from_ring_buffer(const struct nvtop_interface
   return total_to_draw;
 }
 
-static void draw_plots(struct nvtop_interface *interface) {
+static void draw_plots(struct list_head *devices, struct nvtop_interface *interface) {
   for (unsigned plot_id = 0; plot_id < interface->num_plots; ++plot_id) {
     // The frame window (plot->win) is never erased here: it only carries
     // the border, axis labels and legend, all redrawn on layout changes.
@@ -1959,7 +2100,7 @@ static void draw_plots(struct nvtop_interface *interface) {
     char plot_legend[MAX_LINES_PER_PLOT][PLOT_MAX_LEGEND_SIZE];
 
     unsigned num_lines = populate_plot_data_from_ring_buffer(
-        interface, &interface->plots[plot_id], interface->plots[plot_id].num_data * MAX_LINES_PER_PLOT,
+        devices, interface, &interface->plots[plot_id], interface->plots[plot_id].num_data * MAX_LINES_PER_PLOT,
         interface->plots[plot_id].data, plot_legend);
 
     nvtop_line_plot(interface->plots[plot_id].plot_window, interface->plots[plot_id].num_data,
@@ -1991,7 +2132,7 @@ void draw_gpu_info_ncurses(unsigned devices_count, struct list_head *devices, st
 
   if (!interface->setup_win.visible) {
     if (interface->redraw_all || interface->devices_dirty) {
-      draw_plots(interface);
+      draw_plots(devices, interface);
     }
     if (interface->redraw_all || interface->process_dirty) {
       draw_processes(devices, interface);
@@ -2239,6 +2380,24 @@ void interface_check_monitored_gpu_change(struct nvtop_interface **interface, un
     nvtop_interface_option options_copy = (*interface)->options;
     options_copy.has_monitored_set_changed = false;
     memset(&(*interface)->options, 0, sizeof(options_copy));
+    // Reset NVLink probe cache when monitored device set changes — the user
+    // may have switched from an NVLink GPU to a non-NVLink one (or vice versa).
+    // The cache will be repopulated on the next refresh cycle.
+    any_device_has_nvlink = false;
+    any_device_has_nvlink_active = false;
+    // Reset fan field to default width — it may have been compacted to 8 for
+    // NVLink-active layout. Without this, initialize_curses() below would
+    // allocate fan_speed windows at stale width 8.
+    sizeof_device_field[device_fan_speed] = 11;
+    // Reset NVLink probes on all monitored GPUs so they get probed fresh.
+    {
+      struct gpu_info *g;
+      list_for_each_entry(g, monitoredGpus, list) nvtop_reset_nvlink_cache(g);
+    }
+    // Re-probe NVLink now that caches are cleared, so that
+    // any_device_has_nvlink_active is correct when initialize_curses()
+    // calls initialize_all_windows() for layout decisions.
+    nvtop_probe_nvlink_list(monitoredGpus);
     *num_monitored_gpus =
         interface_check_and_fix_monitored_gpus(allDevCount, monitoredGpus, nonMonitoredGpus, &options_copy);
     clean_ncurses(*interface);
@@ -2333,6 +2492,7 @@ void print_snapshot(struct list_head *devices, bool use_fahrenheit_option, bool 
     const char *indent_level_eight = "       ";
 
     const char *device_name_field = "device_name";
+    const char *device_architecture_field = "device_architecture";
     const char *gpu_clock_field = "gpu_clock";
     const char *mem_clock_field = "mem_clock";
     const char *temp_field = "temp";
@@ -2352,6 +2512,18 @@ void print_snapshot(struct list_head *devices, bool use_fahrenheit_option, bool 
     else
       printf("%s\"%s\": null,\n", indent_level_four, device_name_field);
 
+    // Device Architecture
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, device_architecture))
+      printf("%s\"%s\": \"%s\",\n", indent_level_four, device_architecture_field, device->static_info.device_architecture);
+    else
+      printf("%s\"%s\": null,\n", indent_level_four, device_architecture_field);
+
+    // Memory Type
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, memory_type))
+      printf("%s\"memory_type\": \"%s\",\n", indent_level_four, device->static_info.memory_type);
+    else
+      printf("%s\"memory_type\": null,\n", indent_level_four);
+
     // GPU Clock Speed
     if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_clock_speed))
       printf("%s\"%s\": \"%uMHz\",\n", indent_level_four, gpu_clock_field, device->dynamic_info.gpu_clock_speed);
@@ -2363,6 +2535,14 @@ void print_snapshot(struct list_head *devices, bool use_fahrenheit_option, bool 
       printf("%s\"%s\": \"%uMHz\",\n", indent_level_four, mem_clock_field, device->dynamic_info.mem_clock_speed);
     else
       printf("%s\"%s\": null,\n", indent_level_four, mem_clock_field);
+
+    // Vendor specific clock domains, keyed by the name the vendor gives them
+    unsigned extra_clock_count =
+        GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, extra_clocks) ? device->dynamic_info.extra_clock_count : 0;
+    for (unsigned i = 0; i < extra_clock_count; ++i) {
+      const struct gpuinfo_extra_clock *clock = &device->dynamic_info.extra_clocks[i];
+      printf("%s\"%s_clock\": \"%uMHz\",\n", indent_level_four, clock->name, clock->speed);
+    }
 
     // GPU Temperature
     if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_temp)) {
