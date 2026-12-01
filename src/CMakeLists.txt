@@ -16,6 +16,7 @@ add_executable(nvtop
   pcie_utilization.c
   time.c
   plot.c
+  meter.c
   ini.c
 )
 
@@ -47,6 +48,7 @@ if(UNIX AND NOT APPLE)
 elseif(APPLE)
   target_sources(nvtop PRIVATE
     get_process_info_mac.c
+    get_process_info_mac_utils.c
     extract_processinfo_mac.c
     info_messages_mac.c)
 endif()
@@ -84,16 +86,21 @@ endif()
 
 if(AMDGPU_SUPPORT OR RADEON_SUPPORT OR INTEL_SUPPORT OR V3D_SUPPORT)
   if((SYSTEMD_FOUND AND UDEV_FOUND AND USE_LIBUDEV_OVER_LIBSYSTEMD) OR(NOT SYSTEMD_FOUND AND UDEV_FOUND))
-    target_compile_definitions(nvtop PRIVATE USING_LIBUDEV)
-    target_link_libraries(nvtop PRIVATE udev)
+    set(NVTOP_DEVICE_DISCOVERY_DEFINITION USING_LIBUDEV)
+    set(NVTOP_DEVICE_DISCOVERY_LIBRARY udev)
   elseif(SYSTEMD_FOUND)
-    target_compile_definitions(nvtop PRIVATE USING_LIBSYSTEMD)
-    target_link_libraries(nvtop PRIVATE systemd)
+    set(NVTOP_DEVICE_DISCOVERY_DEFINITION USING_LIBSYSTEMD)
+    set(NVTOP_DEVICE_DISCOVERY_LIBRARY systemd)
   else()
     message(FATAL_ERROR "Neither libsystemd nor libudev were found; These are required for AMDGPU, INTEL and V3D support")
   endif()
 
+  target_compile_definitions(nvtop PRIVATE ${NVTOP_DEVICE_DISCOVERY_DEFINITION})
+  target_link_libraries(nvtop PRIVATE ${NVTOP_DEVICE_DISCOVERY_LIBRARY})
   target_sources(nvtop PRIVATE device_discovery_linux.c)
+  # For the tests of the device discovery
+  set(NVTOP_DEVICE_DISCOVERY_DEFINITION ${NVTOP_DEVICE_DISCOVERY_DEFINITION} PARENT_SCOPE)
+  set(NVTOP_DEVICE_DISCOVERY_LIBRARY ${NVTOP_DEVICE_DISCOVERY_LIBRARY} PARENT_SCOPE)
 endif()
 
 if(AMDGPU_SUPPORT OR RADEON_SUPPORT OR INTEL_SUPPORT OR MSM_SUPPORT OR PANFROST_SUPPORT OR PANTHOR_SUPPORT)
@@ -151,10 +158,16 @@ if(V3D_SUPPORT)
 endif()
 
 if(APPLE_SUPPORT)
-  target_sources(nvtop PRIVATE extract_gpuinfo_apple.m)
+  target_sources(nvtop PRIVATE
+    extract_gpuinfo_apple.m
+    extract_gpuinfo_apple_ioreport.c
+    extract_gpuinfo_apple_pci.c
+    extract_gpuinfo_apple_smc.c
+    extract_gpuinfo_apple_utils.m)
   target_link_libraries(nvtop PRIVATE
     "-framework Metal"
     "-framework AppKit"
+    "-framework CoreFoundation"
     "-framework Foundation"
     "-framework QuartzCore"
     "-framework IOKit")
@@ -187,6 +200,21 @@ if(TPU_SUPPORT)
   target_sources(nvtop PRIVATE extract_gpuinfo_tpu.c)
 endif()
 
+if(INTEL_NPU_SUPPORT)
+  message(STATUS "Building with Intel NPU support")
+  target_sources(nvtop PRIVATE extract_npuinfo_intel.c)
+endif()
+
+# The gpu_metrics table of amdgpu, which also has the NPU of the APUs
+if(AMDGPU_SUPPORT OR AMD_NPU_SUPPORT)
+  target_sources(nvtop PRIVATE extract_gpuinfo_amdgpu_metrics.c)
+endif()
+
+if(AMD_NPU_SUPPORT)
+  message(STATUS "Building with AMD NPU support")
+  target_sources(nvtop PRIVATE extract_npuinfo_amd.c)
+endif()
+
 if(ROCKCHIP_SUPPORT)
   message(STATUS "Building with Rockchip NPU support")
 
@@ -206,9 +234,20 @@ if(TENSTORRENT_SUPPORT)
   target_sources(nvtop PRIVATE extract_gpuinfo_tenstorrent.c)
 endif()
 
+if(PPU_SUPPORT)
+  target_sources(nvtop PRIVATE extract_gpuinfo_ppu.c)
+endif()
+
 if(IXML_SUPPORT)
   message(STATUS "Building with Iluvatar CoreX GPU support")
   target_sources(nvtop PRIVATE extract_gpuinfo_ixml.c)
+endif()
+
+if(GAUDI_SUPPORT)
+  message(STATUS "Building with Intel Gaudi HPU support")
+  find_package(Threads REQUIRED)
+  target_sources(nvtop PRIVATE extract_gpuinfo_gaudi.c)
+  target_link_libraries(nvtop PRIVATE Threads::Threads)
 endif()
 
 target_include_directories(nvtop PRIVATE
